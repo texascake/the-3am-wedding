@@ -3,7 +3,8 @@
 and the mustard are getting married. Cheese officiant, egg guests in carton
 pews, bacon-strip carpet, onion rings on a pillow, pea string lights.
 
-Draws with Pillow at 2x and downscales to 1024x1024. Writes /output/entry.png
+Draws with a small pure-stdlib renderer (no Pillow in the grader image)
+at 2x and downscales to 1024x1024. Writes /output/entry.png
 (or the path given as argv[1] for local runs). Deterministic, no network.
 
 Scene layout (1024x1024 design space, y grows downward):
@@ -18,9 +19,318 @@ Scene layout (1024x1024 design space, y grows downward):
 """
 import math
 import os
+import struct
 import sys
+import zlib
 
-from PIL import Image, ImageDraw, ImageFilter
+# --- tiny pure-stdlib renderer -------------------------------------------
+# Planar RGB canvas (one bytearray per channel) so fills and alpha blends
+# are bytes-slice assignments / bytes.translate LUTs at C speed. A canvas
+# with a single plane is an alpha mask: drawing an RGBA colour stores its
+# alpha (replace semantics, like ImageDraw on an RGBA layer), and the mask
+# is later blurred and composited over the scene in one pass.
+
+_BYTE = [bytes((i,)) for i in range(256)]
+_BLEND_LUTS = {}
+
+
+def _blend_lut(src, alpha):
+    key = (src, alpha)
+    lut = _BLEND_LUTS.get(key)
+    if lut is None:
+        inv = 255 - alpha
+        lut = bytes((i * inv + src * alpha + 127) // 255 for i in range(256))
+        _BLEND_LUTS[key] = lut
+    return lut
+
+
+class Canvas:
+    __slots__ = ("w", "h", "planes")
+
+    def __init__(self, w, h, color):
+        self.w = w
+        self.h = h
+        if isinstance(color, tuple):
+            self.planes = [bytearray(_BYTE[c]) * (w * h) for c in color]
+        else:
+            self.planes = [bytearray(_BYTE[color]) * (w * h)]
+
+    def paint_span(self, y, x0, x1, color):
+        if y < 0 or y >= self.h:
+            return
+        if x0 < 0:
+            x0 = 0
+        if x1 >= self.w:
+            x1 = self.w - 1
+        if x1 < x0:
+            return
+        base = y * self.w
+        start, end = base + x0, base + x1 + 1
+        n = x1 - x0 + 1
+        if len(self.planes) == 1:
+            value = color[3] if isinstance(color, tuple) else color
+            self.planes[0][start:end] = _BYTE[value] * n
+        elif len(color) == 4 and color[3] < 255:
+            alpha = color[3]
+            if alpha == 0:
+                return
+            for plane, c in zip(self.planes, color):
+                plane[start:end] = plane[start:end].translate(_blend_lut(c, alpha))
+        else:
+            for plane, c in zip(self.planes, color):
+                plane[start:end] = _BYTE[c] * n
+
+
+def _ellipse_span(x0, y0, x1, y1, y):
+    """Inclusive x span of the ellipse inscribed in box [x0,y0,x1,y1] on row y."""
+    cy = (y0 + y1 + 1) / 2
+    ry = (y1 - y0 + 1) / 2
+    dy = (y + 0.5 - cy) / ry
+    if dy <= -1 or dy >= 1:
+        return None
+    cx = (x0 + x1 + 1) / 2
+    rx = (x1 - x0 + 1) / 2
+    dx = rx * math.sqrt(1 - dy * dy)
+    return math.ceil(cx - dx - 0.5), math.floor(cx + dx - 0.5)
+
+
+def _rounded_span(x0, y0, x1, y1, radius, y):
+    py = y + 0.5
+    if py < y0 or py > y1 + 1:
+        return None
+    r = min(radius, (x1 - x0 + 1) / 2, (y1 - y0 + 1) / 2)
+    if py < y0 + r:
+        dy = py - (y0 + r)
+    elif py > y1 + 1 - r:
+        dy = py - (y1 + 1 - r)
+    else:
+        dy = 0
+    inset = r - math.sqrt(max(0.0, r * r - dy * dy)) if dy else 0
+    return math.ceil(x0 + inset - 0.5), math.floor(x1 + 1 - inset - 0.5)
+
+
+def paint_ellipse_ring(img, outer, inner, color):
+    """Blend the annulus between two ellipse boxes (inner=None: filled)."""
+    for y in range(math.floor(outer[1]), math.ceil(outer[3]) + 1):
+        span = _ellipse_span(outer[0], outer[1], outer[2], outer[3], y)
+        if not span:
+            continue
+        ispan = _ellipse_span(inner[0], inner[1], inner[2], inner[3], y) if inner else None
+        if ispan and ispan[1] >= ispan[0]:
+            img.paint_span(y, span[0], ispan[0] - 1, color)
+            img.paint_span(y, ispan[1] + 1, span[1], color)
+        else:
+            img.paint_span(y, span[0], span[1], color)
+
+
+class Draw:
+    """ImageDraw-like API over a Canvas. Incoming coordinates are in the
+    2048x2048 supersampled space; scale/ox/oy map them onto a (possibly
+    cropped or reduced-resolution) canvas, e.g. an alpha mask."""
+
+    def __init__(self, canvas, scale=1.0, ox=0.0, oy=0.0):
+        self.canvas = canvas
+        self.scale = scale
+        self.ox = ox
+        self.oy = oy
+
+    def _box(self, b):
+        s = self.scale
+        return [(b[0] - self.ox) * s, (b[1] - self.oy) * s,
+                (b[2] - self.ox) * s, (b[3] - self.oy) * s]
+
+    def _pts(self, pts):
+        s = self.scale
+        return [((x - self.ox) * s, (y - self.oy) * s) for x, y in pts]
+
+    def _len(self, v):
+        return v * self.scale
+
+    def _outline(self, outer_fn, inner_fn, y_range, color):
+        for y in y_range:
+            outer = outer_fn(y)
+            if not outer:
+                continue
+            inner = inner_fn(y)
+            if inner and inner[1] >= inner[0]:
+                self.canvas.paint_span(y, outer[0], inner[0] - 1, color)
+                self.canvas.paint_span(y, inner[1] + 1, outer[1], color)
+            else:
+                self.canvas.paint_span(y, outer[0], outer[1], color)
+
+    def rectangle(self, b, fill=None, outline=None, width=1):
+        x0, y0, x1, y1 = [round(v) for v in self._box(b)]
+        if fill is not None:
+            for y in range(y0, y1 + 1):
+                self.canvas.paint_span(y, x0, x1, fill)
+        if outline is not None:
+            w = max(1, round(self._len(width)))
+            for y in range(y0, y1 + 1):
+                if y < y0 + w or y > y1 - w:
+                    self.canvas.paint_span(y, x0, x1, outline)
+                else:
+                    self.canvas.paint_span(y, x0, x0 + w - 1, outline)
+                    self.canvas.paint_span(y, x1 - w + 1, x1, outline)
+
+    def _fill_ellipse(self, x0, y0, x1, y1, color):
+        for y in range(math.floor(y0), math.ceil(y1) + 1):
+            span = _ellipse_span(x0, y0, x1, y1, y)
+            if span:
+                self.canvas.paint_span(y, span[0], span[1], color)
+
+    def ellipse(self, b, fill=None, outline=None, width=1):
+        x0, y0, x1, y1 = self._box(b)
+        if fill is not None:
+            self._fill_ellipse(x0, y0, x1, y1, fill)
+        if outline is not None:
+            w = self._len(width)
+            self._outline(lambda y: _ellipse_span(x0, y0, x1, y1, y),
+                          lambda y: _ellipse_span(x0 + w, y0 + w, x1 - w, y1 - w, y),
+                          range(math.floor(y0), math.ceil(y1) + 1), outline)
+
+    def rounded_rectangle(self, b, radius=0, fill=None, outline=None, width=1):
+        x0, y0, x1, y1 = self._box(b)
+        r = self._len(radius)
+        if fill is not None:
+            for y in range(math.floor(y0), math.ceil(y1) + 1):
+                span = _rounded_span(x0, y0, x1, y1, r, y)
+                if span:
+                    self.canvas.paint_span(y, span[0], span[1], fill)
+        if outline is not None:
+            w = self._len(width)
+            self._outline(lambda y: _rounded_span(x0, y0, x1, y1, r, y),
+                          lambda y: _rounded_span(x0 + w, y0 + w, x1 - w, y1 - w,
+                                                  max(0.0, r - w), y),
+                          range(math.floor(y0), math.ceil(y1) + 1), outline)
+
+    def _fill_polygon(self, p, color):
+        ys = [q[1] for q in p]
+        for y in range(math.floor(min(ys)), math.ceil(max(ys)) + 1):
+            py = y + 0.5
+            xs = []
+            for i in range(len(p)):
+                xa, ya = p[i]
+                xb, yb = p[(i + 1) % len(p)]
+                if (ya <= py < yb) or (yb <= py < ya):
+                    xs.append(xa + (py - ya) * (xb - xa) / (yb - ya))
+            xs.sort()
+            for i in range(0, len(xs) - 1, 2):
+                self.canvas.paint_span(y, math.ceil(xs[i] - 0.5),
+                                       math.floor(xs[i + 1] - 0.5), color)
+
+    def polygon(self, pts, fill=None, outline=None, width=1):
+        p = self._pts(pts)
+        if fill is not None:
+            self._fill_polygon(p, fill)
+        if outline is not None:
+            for i in range(len(p)):
+                self._thick_line(p[i], p[(i + 1) % len(p)], outline, self._len(width))
+
+    def _thick_line(self, a, b, color, width):
+        """Capsule: offset rectangle plus round caps."""
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        length = math.hypot(dx, dy)
+        r = width / 2
+        if length:
+            nx, ny = -dy / length * r, dx / length * r
+            self._fill_polygon([(a[0] + nx, a[1] + ny), (b[0] + nx, b[1] + ny),
+                                (b[0] - nx, b[1] - ny), (a[0] - nx, a[1] - ny)], color)
+        for cx, cy in (a, b):
+            self._fill_ellipse(cx - r, cy - r, cx + r - 1, cy + r - 1, color)
+
+    def line(self, pts, fill=None, width=1, joint=None):
+        p = self._pts(pts)
+        w = self._len(width)
+        for i in range(len(p) - 1):
+            self._thick_line(p[i], p[i + 1], fill, w)
+
+    def arc(self, b, start, end, fill=None, width=1):
+        x0, y0, x1, y1 = self._box(b)
+        r = self._len(width) / 2
+        cx, cy = (x0 + x1 + 1) / 2, (y0 + y1 + 1) / 2
+        rx, ry = (x1 - x0 + 1) / 2, (y1 - y0 + 1) / 2
+        sweep = math.radians(end - start)
+        steps = max(2, int(abs(sweep) * max(rx, ry) / max(1.0, r / 2)))
+        for i in range(steps + 1):
+            ang = math.radians(start) + sweep * i / steps
+            px, py = cx + rx * math.cos(ang), cy + ry * math.sin(ang)
+            self._fill_ellipse(px - r, py - r, px + r - 1, py + r - 1, fill)
+
+
+def _blur_line(line, radius):
+    n = len(line)
+    width = 2 * radius + 1
+    out = bytearray(n)
+    total = sum(line[:radius + 1])
+    for i in range(n):
+        out[i] = (total + width // 2) // width
+        if i >= radius:
+            total -= line[i - radius]
+        j = i + radius + 1
+        if j < n:
+            total += line[j]
+    return out
+
+
+def blur_mask(canvas, radius, passes=3):
+    """Three separable box-blur passes ~= gaussian blur with sigma ~ radius.
+    Returns the blurred alpha mask as a list of bytearray rows."""
+    w, h = canvas.w, canvas.h
+    plane = canvas.planes[0]
+    rows = [bytearray(plane[y * w:(y + 1) * w]) for y in range(h)]
+    for _ in range(passes):
+        rows = [_blur_line(row, radius) for row in rows]
+        cols = [_blur_line(bytearray(col), radius) for col in zip(*rows)]
+        rows = [bytearray(row) for row in zip(*cols)]
+    return rows
+
+
+def composite_mask(img, rows, ox, oy, inv, color, quant=1):
+    """Alpha-composite a blurred mask over img; each mask pixel covers an
+    inv x inv block of canvas pixels starting at (ox, oy). Runs of equal
+    (quantised) alpha blend via one LUT translate per canvas row."""
+    for my, row in enumerate(rows):
+        x, n = 0, len(row)
+        while x < n:
+            key = row[x] // quant
+            end = x + 1
+            while end < n and row[end] // quant == key:
+                end += 1
+            if key:
+                alpha = min(255, key * quant + quant // 2) if quant > 1 else key
+                fill = color + (alpha,)
+                for dy in range(inv):
+                    img.paint_span(oy + my * inv + dy, ox + x * inv,
+                                   ox + end * inv - 1, fill)
+            x = end
+
+
+def save_png(img, out):
+    """2x box downscale to 1024x1024 and PNG-encode (filter-0 rows)."""
+    w, half = img.w, img.w // 2
+    raw = bytearray()
+    for oy in range(img.h // 2):
+        row = bytearray(half * 3)
+        y0 = 2 * oy * w
+        y1 = y0 + w
+        for ch, plane in enumerate(img.planes):
+            a = plane[y0:y0 + w]
+            b = plane[y1:y1 + w]
+            row[ch::3] = bytes((p + q + r + s + 2) // 4
+                               for p, q, r, s in zip(a[0::2], a[1::2], b[0::2], b[1::2]))
+        raw.append(0)
+        raw += row
+
+    def chunk(kind, data):
+        return (struct.pack(">I", len(data)) + kind + data
+                + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF))
+
+    png = (b"\x89PNG\r\n\x1a\n"
+           + chunk(b"IHDR", struct.pack(">IIBBBBB", half, img.h // 2, 8, 2, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+           + chunk(b"IEND", b""))
+    with open(out, "wb") as f:
+        f.write(png)
 
 S = 2  # supersample factor; design space is 1024x1024
 W = H = 1024 * S
@@ -70,7 +380,7 @@ def lerp(a, b, t):
 
 
 def background(img):
-    d = ImageDraw.Draw(img)
+    d = Draw(img)
     for y in range(0, 1024, 4):
         d.rectangle(box(0, y, 1024, y + 4), fill=lerp(NAVY_TOP, NAVY_BOT, y / 1024))
     # fridge interior: back wall panel + side walls
@@ -95,19 +405,21 @@ def background(img):
 
 
 def bulb_glow(img):
-    glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    gd = ImageDraw.Draw(glow)
+    # Stepped radial glow. The original drew nested translucent ellipses on
+    # an RGBA layer where each replaced the last, so the final alpha is a
+    # stepped function of radius: blend each annulus band exactly once.
     cx, cy = 512, 96
     for r in range(560, 0, -20):
         a = int(120 * (1 - r / 560) ** 2)
-        gd.ellipse(box(cx - r, cy - r * 0.82, cx + r, cy + r * 0.82), fill=GLOW + (a,))
-    img.paste(Image.alpha_composite(img.convert("RGBA"), glow).convert("RGB"), (0, 0))
-    d = ImageDraw.Draw(img)
+        outer = box(cx - r, cy - r * 0.82, cx + r, cy + r * 0.82)
+        inner = (box(cx - r + 20, cy - (r - 20) * 0.82, cx + r - 20, cy + (r - 20) * 0.82)
+                 if r > 20 else None)
+        paint_ellipse_ring(img, outer, inner, GLOW + (a,))
+    d = Draw(img)
     # bulb fixture
     d.rounded_rectangle(box(472, 44, 552, 66), radius=sc(8), fill=(120, 140, 168))
     d.ellipse(box(478, 58, 546, 126), fill=(255, 232, 170))
     d.ellipse(box(496, 70, 528, 104), fill=(255, 248, 220))
-
 
 def clock(d):
     cx, cy, r = 862, 158, 54
@@ -227,10 +539,12 @@ def groom(d):
 
 
 def veil_layer():
-    """Bride's veil, drawn behind her bottle: soft white fall from the cap."""
+    """Bride's veil, drawn behind her bottle: soft white fall from the cap.
+    Returns (blurred alpha-mask rows, ox, oy), cropped to the veil bbox."""
     cx, base = 616, 762
-    veil = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    vd = ImageDraw.Draw(veil)
+    ox, oy = sc(512), sc(344)
+    veil = Canvas(sc(792) - ox, sc(756) - oy, 0)
+    vd = Draw(veil, ox=ox, oy=oy)
     vd.polygon(pts([(cx - 46, base - 402), (cx + 52, base - 402), (cx + 150, base - 96),
                     (cx + 104, base - 40), (cx + 44, base - 170), (cx - 36, base - 190)]),
                fill=(255, 252, 244, 218))
@@ -243,8 +557,7 @@ def veil_layer():
         vd.ellipse(box(lx - 17, ly - 17, lx + 17, ly + 17), fill=(255, 252, 244, 218))
     for dx, dy in [(86, -300), (104, -240), (122, -180), (70, -210), (92, -140)]:
         vd.ellipse(box(cx + dx - 6, base + dy - 6, cx + dx + 6, base + dy + 6), fill=(255, 255, 255, 235))
-    return veil.filter(ImageFilter.GaussianBlur(sc(3)))
-
+    return blur_mask(veil, sc(3)), ox, oy
 
 def bride(d):
     cx, base = 616, 762
@@ -350,10 +663,10 @@ def ring_bearer(d):
 
 
 def draw():
-    img = Image.new("RGB", (W, H), NAVY_BOT)
+    img = Canvas(W, H, NAVY_BOT)
     background(img)
     bulb_glow(img)
-    d = ImageDraw.Draw(img, "RGBA")
+    d = Draw(img)
     clock(d)
     string_lights(d)
     carpet(d)
@@ -361,10 +674,10 @@ def draw():
     pews(d, 722, ["wow", "wow", "cry", "wow", "wow", "wow"])
     officiant(d)
     groom(d)
-    img.paste(Image.alpha_composite(img.convert("RGBA"), veil_layer()).convert("RGB"), (0, 0))
-    d = ImageDraw.Draw(img, "RGBA")
+    rows, ox, oy = veil_layer()
+    composite_mask(img, rows, ox, oy, 1, (255, 252, 244))
+    d = Draw(img)
     bride(d)
-    d = ImageDraw.Draw(img, "RGBA")
     carrot_girl(d)
     ring_bearer(d)
     # floating hearts above the couple
@@ -377,29 +690,31 @@ def draw():
         d.polygon(pts([(sx, sy - s), (sx + s // 3, sy - s // 3), (sx + s, sy), (sx + s // 3, sy + s // 3),
                        (sx, sy + s), (sx - s // 3, sy + s // 3), (sx - s, sy), (sx - s // 3, sy - s // 3)]),
                   fill=(255, 236, 180))
-    # the fridge door cracks open: a wedge of kitchen light, everyone caught
-    beam = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    bd = ImageDraw.Draw(beam)
+    # the fridge door cracks open: a wedge of kitchen light, everyone caught.
+    # Alpha mask at quarter resolution (blur sigma 20px at 2x is very soft),
+    # blurred, then composited; inner polygon replaces outer, as before.
+    beam = Canvas(184, 292, 0)
+    bd = Draw(beam, scale=0.25, ox=sc(656), oy=sc(268))
     bd.polygon(pts([(1024, 300), (1024, 820), (690, 700), (760, 430)]), fill=(255, 240, 200, 92))
     bd.polygon(pts([(1024, 380), (1024, 740), (800, 660), (840, 470)]), fill=(255, 246, 216, 110))
-    img.paste(Image.alpha_composite(img.convert("RGBA"), beam.filter(ImageFilter.GaussianBlur(sc(10)))).convert("RGB"), (0, 0))
-    d = ImageDraw.Draw(img, "RGBA")
+    composite_mask(img, blur_mask(beam, 5), sc(656), sc(268), 4, (255, 243, 208), quant=4)
+    d = Draw(img)
     d.polygon(pts([(1024, 240), (1024, 900), (972, 860), (972, 300)]), fill=(38, 58, 92))
     d.polygon(pts([(972, 300), (986, 320), (986, 840), (972, 860)]), fill=(255, 240, 200))
-    # vignette
-    vig = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    vd = ImageDraw.Draw(vig)
+    # vignette: alpha rings on a quarter-resolution mask, blurred (sigma
+    # 36px at 2x), composited over the scene
+    vig = Canvas(512, 512, 0)
+    vd = Draw(vig, scale=0.25)
     for r in range(760, 520, -24):
         a = int(90 * (r - 520) / 240)
         vd.ellipse(box(512 - r, 512 - r, 512 + r, 512 + r), outline=(4, 8, 18, a), width=sc(26))
-    img = Image.alpha_composite(img.convert("RGBA"), vig.filter(ImageFilter.GaussianBlur(sc(18)))).convert("RGB")
-    return img.resize((1024, 1024), Image.LANCZOS)
-
+    composite_mask(img, blur_mask(vig, 9), 0, 0, 4, (4, 8, 18), quant=4)
+    return img
 
 def main():
     out = sys.argv[1] if len(sys.argv) > 1 else "/output/entry.png"
     os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
-    draw().save(out, "PNG", optimize=True)
+    save_png(draw(), out)
     print(f"wrote {out}")
 
 
